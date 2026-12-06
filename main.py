@@ -9,6 +9,7 @@ class Bot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.members = True  # 需要在 Developer Portal 開啟 Server Members Intent
+        intents.message_content = True  # 防刷頻需要讀訊息內容，要在 Developer Portal 開啟 Message Content Intent
         super().__init__(
             command_prefix=commands.when_mentioned,
             intents=intents,
@@ -16,6 +17,7 @@ class Bot(commands.Bot):
 
     async def setup_hook(self):
         await self.load_extension("cogs.manage")
+        await self.load_extension("cogs.antispam")
         synced = await self.tree.sync()
         print(f"已同步 {len(synced)} 個斜線指令")
 

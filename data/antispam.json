@@ -1,0 +1,14 @@
+{
+  "1556124555167273080": {
+    "enabled": true,
+    "mute_role_id": 1579073577053978765,
+    "repeat": 10,
+    "emoji": 10,
+    "ignored": [
+      1556268232313278545
+    ],
+    "points": {},
+    "mutes": {},
+    "delete_spam": true
+  }
+}
