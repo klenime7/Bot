@@ -3,7 +3,21 @@
 import aiohttp
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands 
+
+ALIAS = {
+    "台北": "Taipei", "臺北": "Taipei",
+    "新北": "New Taipei",
+    "桃園": "Taoyuan",
+    "新竹": "Hsinchu",
+    "台中": "Taichung", "臺中": "Taichung",
+    "彰化": "Changhua",
+    "嘉義": "Chiayi",
+    "台南": "Tainan", "臺南": "Tainan",
+    "高雄": "Kaohsiung",
+    "花蓮": "Hualien",
+    "台東": "Taitung", "臺東": "Taitung",
+}
 
 WEATHER_CODES = {
     0: "☀️ 晴朗", 1: "🌤️ 大致晴朗", 2: "⛅ 多雲", 3: "☁️ 陰天",
