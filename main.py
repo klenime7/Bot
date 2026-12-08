@@ -16,7 +16,7 @@ class Bot(commands.Bot):
         )
 
     async def setup_hook(self):
-        await self.load_extension("cogs.manage")
+        await self.load_extension("cogs.createchatroom")
         await self.load_extension("cogs.antispam")
         await self.load_extension("cogs.welcome")
         await self.load_extension("cogs.wordfilter")
