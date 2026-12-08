@@ -38,12 +38,14 @@ class Weather(commands.Cog):
     async def weather(self, interaction: discord.Interaction, city: str):
         await interaction.response.defer()
 
+        search_city = ALIAS.get(city.strip(), city.strip())
+        print(f"輸入：{city} → 查詢：{search_city}")
+
         timeout = aiohttp.ClientTimeout(total=15)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(
                 "https://geocoding-api.open-meteo.com/v1/search",
-                params={"name": city, "count": 1, "language": "zh"},
-                print(f"輸入：{city} → 查詢：{name}")
+                params={"name": search_city, "count": 1, "language": "zh"},
             ) as response:
                 response.raise_for_status()
                 geo = await response.json()
