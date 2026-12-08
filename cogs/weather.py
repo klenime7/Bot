@@ -43,6 +43,7 @@ class Weather(commands.Cog):
             async with session.get(
                 "https://geocoding-api.open-meteo.com/v1/search",
                 params={"name": city, "count": 1, "language": "zh"},
+                print(f"輸入：{city} → 查詢：{name}")
             ) as response:
                 response.raise_for_status()
                 geo = await response.json()
