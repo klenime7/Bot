@@ -19,6 +19,20 @@ ALIAS = {
     "台東": "Taitung", "臺東": "Taitung",
 }
 
+COUNTRY = {
+    "台灣": "TW", "臺灣": "TW", "taiwan": "TW",
+    "日本": "JP", "japan": "JP",
+    "韓國": "KR", "南韓": "KR", "korea": "KR",
+    "中國": "CN", "china": "CN",
+    "香港": "HK", "澳門": "MO",
+    "新加坡": "SG", "泰國": "TH", "越南": "VN",
+    "馬來西亞": "MY", "菲律賓": "PH", "印尼": "ID",
+    "美國": "US", "usa": "US", "us": "US",
+    "英國": "GB", "uk": "GB",
+    "法國": "FR", "德國": "DE", "義大利": "IT",
+    "加拿大": "CA", "澳洲": "AU", "紐西蘭": "NZ",
+}
+
 WEATHER_CODES = {
     0: "☀️ 晴朗", 1: "🌤️ 大致晴朗", 2: "⛅ 多雲", 3: "☁️ 陰天",
     45: "🌫️ 霧", 48: "🌫️ 霧凇",
@@ -33,23 +47,29 @@ class Weather(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-    @app_commands.command(name="weather", description="查詢天氣")
-    @app_commands.describe(city="城市名稱，例如 台北、Tokyo")
-    async def weather(self, interaction: discord.Interaction, city: str):
-        await interaction.response.defer()
+        @app_commands.command(name="weather", description="查詢天氣")
+    @app_commands.describe(country="國家，例如 台灣、日本、US", city="城市，例如 台中、Tokyo")
+    async def weather(self, i: discord.Interaction, country: str, city: str):
+        await i.response.defer()
 
-        timeout = aiohttp.ClientTimeout(total=15)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(
-                "https://geocoding-api.open-meteo.com/v1/search",
-                params={"name": city, "count": 1, "language": "zh"},
-                print(f"輸入：{city} → 查詢：{name}")
-            ) as response:
-                response.raise_for_status()
-                geo = await response.json()
+        name = ALIAS.get(city.strip(), city.strip())
+        key = country.strip().lower()
+        code = COUNTRY.get(key) or COUNTRY.get(country.strip())
+        if not code and len(key) == 2 and key.isalpha():
+            code = key.upper()  # 直接輸入兩碼代碼，例如 TW
+        if not code:
+            await i.followup.send(f"不認得國家「{country}」，可以直接輸入兩碼代碼，例如 TW、JP、US")
+            return
+        print(f"國家：{country} → {code}｜城市：{city} → {name}")
 
+        async with aiohttp.ClientSession() as s:
+            # 1. 地名 → 經緯度（限定國家）
+            async with s.get("https://geocoding-api.open-meteo.com/v1/search",
+                             params={"name": name, "count": 1, "language": "zh",
+                                     "countryCode": code}) as r:
+                geo = await r.json()
             if not geo.get("results"):
-                await interaction.followup.send(f"找不到「{city}」")
+                await i.followup.send(f"在「{country}」找不到「{city}」，可以試試英文，例如 Taichung")
                 return
 
             place = geo["results"][0]
