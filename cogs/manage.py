@@ -15,6 +15,7 @@
 """
 
 import json
+from datetime import timedelta
 from pathlib import Path
 
 import discord
@@ -172,6 +173,74 @@ class VoiceRoom(commands.Cog):
             color=role.color if role.color.value else discord.Color.blue(),
         )
         await send(embed=embed, **kwargs)
+
+    @app_commands.command(
+        name="purge",
+        description="批量刪除指定頻道的訊息",
+    )
+    @app_commands.rename(channel="頻道", amount="數量", user="使用者")
+    @app_commands.describe(
+        channel="要刪除訊息的頻道",
+        amount="要刪除幾則（1～500）",
+        user="只刪除這位使用者的訊息（不填就不分使用者）",
+    )
+    @app_commands.default_permissions(manage_messages=True)
+    @app_commands.guild_only()
+    async def purge(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.TextChannel | discord.VoiceChannel | discord.Thread,
+        amount: app_commands.Range[int, 1, 500],
+        user: discord.User | None = None,
+    ):
+        # 指令的使用者和 bot 都要在「目標頻道」有權限
+        if not channel.permissions_for(interaction.user).manage_messages:
+            await interaction.response.send_message(
+                f"❌ 你在 {channel.mention} 沒有「管理訊息」權限。", ephemeral=True
+            )
+            return
+        perms = channel.permissions_for(interaction.guild.me)
+        if not (perms.view_channel and perms.read_message_history and perms.manage_messages):
+            await interaction.response.send_message(
+                f"❌ bot 在 {channel.mention} 需要「檢視頻道」、「讀取訊息歷史」、「管理訊息」權限。",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        # Discord 只能批量刪除 14 天內的訊息
+        cutoff = discord.utils.utcnow() - timedelta(days=14) + timedelta(minutes=5)
+        deleted = 0
+
+        try:
+            # 先找出要刪的訊息（指定使用者時，最多往回搜尋 5000 則）
+            targets = []
+            async for message in channel.history(limit=5000):
+                if message.created_at < cutoff:
+                    break
+                if user is None or message.author.id == user.id:
+                    targets.append(message)
+                    if len(targets) >= amount:
+                        break
+
+            for i in range(0, len(targets), 100):
+                chunk = targets[i : i + 100]
+                await channel.delete_messages(
+                    chunk, reason=f"{interaction.user} 使用 /purge"
+                )
+                deleted += len(chunk)
+        except discord.HTTPException as error:
+            await interaction.followup.send(
+                f"❌ 刪除時發生錯誤，已刪除 `{deleted}` 則。（{error.text}）", ephemeral=True
+            )
+            return
+
+        target_text = f" {user.mention} 的" if user else ""
+        text = f"🧹 已刪除 {channel.mention} 中{target_text} `{deleted}` 則訊息。"
+        if deleted < amount:
+            text += f"{chr(10)}（要求 `{amount}` 則，但可刪除的只有這些：超過 14 天的訊息無法批量刪除）"
+        await interaction.followup.send(text, ephemeral=True)
 
     # ==================== 事件監聽 ====================
 
