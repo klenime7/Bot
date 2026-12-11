@@ -3,7 +3,7 @@
 import aiohttp
 import discord
 from discord import app_commands
-from discord.ext import commands 
+from discord.ext import commands
 
 ALIAS = {
     "台北": "Taipei", "臺北": "Taipei",
@@ -47,10 +47,15 @@ class Weather(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
-        @app_commands.command(name="weather", description="查詢天氣")
-    @app_commands.describe(country="國家，例如 台灣、日本、US", city="城市，例如 台中、Tokyo")
-    async def weather(self, i: discord.Interaction, country: str, city: str):
-        await i.response.defer()
+    @app_commands.command(name="weather", description="查詢天氣")
+    @app_commands.describe(
+        country="國家，例如 台灣、日本、US",
+        city="城市，例如 台中、Tokyo",
+    )
+    async def weather(
+        self, interaction: discord.Interaction, country: str, city: str
+    ):
+        await interaction.response.defer()
 
         name = ALIAS.get(city.strip(), city.strip())
         key = country.strip().lower()
@@ -58,20 +63,34 @@ class Weather(commands.Cog):
         if not code and len(key) == 2 and key.isalpha():
             code = key.upper()  # 直接輸入兩碼代碼，例如 TW
         if not code:
-            await i.followup.send(f"不認得國家「{country}」，可以直接輸入兩碼代碼，例如 TW、JP、US")
+            await interaction.followup.send(
+                f"不認得國家「{country}」，可以直接輸入兩碼代碼，例如 TW、JP、US"
+            )
             return
         print(f"國家：{country} → {code}｜城市：{city} → {name}")
 
-        async with aiohttp.ClientSession() as s:
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             # 1. 地名 → 經緯度（限定國家）
-            async with s.get("https://geocoding-api.open-meteo.com/v1/search",
-                             params={"name": name, "count": 1, "language": "zh",
-                                     "countryCode": code}) as r:
-                geo = await r.json()
+            async with session.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={
+                    "name": name,
+                    "count": 1,
+                    "language": "zh",
+                    "countryCode": code,
+                },
+            ) as response:
+                response.raise_for_status()
+                geo = await response.json()
+
             if not geo.get("results"):
-                await i.followup.send(f"在「{country}」找不到「{city}」，可以試試英文，例如 Taichung")
+                await interaction.followup.send(
+                    f"在「{country}」找不到「{city}」，可以試試英文，例如 Taichung"
+                )
                 return
 
+            # 2. 經緯度 → 天氣
             place = geo["results"][0]
             async with session.get(
                 "https://api.open-meteo.com/v1/forecast",
