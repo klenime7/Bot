@@ -14,7 +14,11 @@
 
 import asyncio
 import logging
-import shlex
+import tempfile
+import time
+import urllib.parse
+import uuid
+from pathlib import Path
 
 import discord
 import yt_dlp
@@ -23,57 +27,217 @@ from discord.ext import commands
 
 logger = logging.getLogger(__name__)
 
-YDL_OPTIONS = {
-    "format": "bestaudio/best",
+# 暫存音訊資料夾（位於系統暫存目錄下）
+TEMP_DIR = Path(tempfile.gettempdir()) / "discord_music_cache"
+
+YDL_BASE_OPTIONS = {
     "noplaylist": True,
     "quiet": True,
+    "noprogress": True,
     "js_runtimes": {"node": {}},
 }
 
+# FFmpeg 只讀本機暫存檔，完全不連網，不需要 -reconnect 或 HTTP headers
 FFMPEG_OPTIONS = {
-    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
     "options": "-vn",
 }
 
 
-def get_audio(query: str) -> dict:
-    """輸入網址或歌名，回傳音訊串流資訊（同步函式，需用 asyncio.to_thread 呼叫）"""
-    if not query.startswith(("http://", "https://")):
-        query = "ytsearch1:" + query  # 不是網址就改成 YouTube 搜尋
+def _safe_unlink(filepath: Path) -> bool:
+    """安全刪除暫存檔；在 Windows 上若檔案剛被 FFmpeg 釋放會有短暫鎖定，重試幾次即可"""
+    for attempt in range(5):
+        try:
+            filepath.unlink(missing_ok=True)
+            return True
+        except PermissionError:
+            if attempt < 4:
+                time.sleep(0.1)
+        except OSError as exc:
+            logger.warning("Failed to delete temp audio %s: %s", filepath, exc)
+            return False
+    logger.warning("Temp audio still locked after retries: %s", filepath)
+    return False
 
-    with yt_dlp.YoutubeDL(YDL_OPTIONS) as ydl:
-        info = ydl.extract_info(query, download=False)  # 只拿網址，不下載
 
-    if "entries" in info:  # 搜尋結果會放在 entries 裡，取第一筆
-        entries = info["entries"]
-        if not entries:
+class TempFileAudio(discord.FFmpegPCMAudio):
+    """播放本機暫存音訊檔，等 FFmpeg 結束後自動刪除暫存檔"""
+
+    def __init__(self, filepath: Path | str, **kwargs) -> None:
+        self.filepath = Path(filepath)
+        self._deleted = False
+        super().__init__(str(self.filepath), **kwargs)
+
+    def cleanup(self) -> None:
+        # 先讓父類別終止 FFmpeg 行程並等待釋放檔案控制代碼，再刪除暫存檔
+        super().cleanup()
+        if not self._deleted:
+            if _safe_unlink(self.filepath):
+                self._deleted = True
+
+
+def _reject_live(info: dict, *, incomplete: bool = False) -> str | None:
+    if info.get("is_live"):
+        return "不支援播放進行中的直播"
+    return None
+
+
+def _pick_valid_entry(info: dict | None) -> dict | None:
+    """從 yt-dlp 搜尋結果中挑出第一筆有效的影片（排除空結果與 /browse/ 藝人頁）"""
+    if not info:
+        return None
+    entries = info.get("entries")
+    if entries is None:
+        return info
+
+    for entry in entries:
+        if not entry:
+            continue
+        entry_url = entry.get("url") or ""
+        entry_id = str(entry.get("id") or "")
+        if "/browse/" in entry_url:
+            continue
+        if "watch?v=" in entry_url or len(entry_id) == 11:
+            return entry
+    return None
+
+
+def resolve_track(query: str) -> dict[str, str]:
+    """解析網址或關鍵字，只取歌名與網頁連結（不下載檔案，給 /add 與搜尋共用）"""
+    query = query.strip()
+    if not query:
+        raise ValueError("請輸入音樂網址或歌名")
+
+    if query.startswith(("http://", "https://")):
+        opts = {
+            **YDL_BASE_OPTIONS,
+            "extract_flat": "in_playlist",
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(query, download=False)
+
+        entry = _pick_valid_entry(info)
+        if not entry:
             raise ValueError("找不到符合的影片")
-        info = entries[0]
+        if entry.get("is_live"):
+            raise ValueError("不支援播放進行中的直播")
+
+        entry_id = str(entry.get("id") or "")
+        webpage_url = (
+            entry.get("webpage_url")
+            or (f"https://www.youtube.com/watch?v={entry_id}" if len(entry_id) == 11 else None)
+            or entry.get("url")
+            or query
+        )
+        return {
+            "title": entry.get("title") or "未知曲目",
+            "webpage_url": webpage_url,
+        }
+
+    # 關鍵字搜尋：YouTube 一般搜尋有時對部分關鍵字（例如「偷偷愛」）會回傳空清單，
+    # 找不到時自動改用 YouTube Music 搜尋（#songs / #videos）作為備援
+    encoded = urllib.parse.quote(query)
+    candidates = (
+        f"ytsearch1:{query}",
+        f"https://music.youtube.com/search?q={encoded}#songs",
+        f"https://music.youtube.com/search?q={encoded}#videos",
+    )
+    search_opts = {
+        **YDL_BASE_OPTIONS,
+        "extract_flat": "in_playlist",
+        "playlistend": 5,
+    }
+    with yt_dlp.YoutubeDL(search_opts) as ydl:
+        for target in candidates:
+            try:
+                info = ydl.extract_info(target, download=False)
+            except Exception as exc:
+                logger.debug("Search candidate %s failed: %s", target, exc)
+                continue
+
+            entry = _pick_valid_entry(info)
+            if entry:
+                entry_id = str(entry.get("id") or "")
+                webpage_url = (
+                    f"https://www.youtube.com/watch?v={entry_id}"
+                    if len(entry_id) == 11
+                    else entry.get("webpage_url") or entry.get("url")
+                )
+                if webpage_url:
+                    return {
+                        "title": entry.get("title") or "未知曲目",
+                        "webpage_url": webpage_url,
+                    }
+
+    raise ValueError(f"找不到符合「{query}」的音樂")
+
+
+def download_audio(query: str) -> dict:
+    """由 yt-dlp 將純音訊下載到系統暫存資料夾，回傳本機檔案路徑與歌曲資訊"""
+    query = query.strip()
+    if not query:
+        raise ValueError("請輸入音樂網址或歌名")
+
+    target_url = query
+    if not query.startswith(("http://", "https://")):
+        resolved = resolve_track(query)
+        target_url = resolved["webpage_url"]
+
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    unique_prefix = uuid.uuid4().hex
+    dl_opts = {
+        **YDL_BASE_OPTIONS,
+        "format": "bestaudio/best",
+        "outtmpl": str(TEMP_DIR / f"{unique_prefix}_%(id)s.%(ext)s"),
+        "overwrites": True,
+        "match_filter": _reject_live,
+    }
+
+    with yt_dlp.YoutubeDL(dl_opts) as ydl:
+        info = ydl.extract_info(target_url, download=True)
+        if not info:
+            raise ValueError("無法取得音樂資訊")
+
+        if "entries" in info:
+            entries = [e for e in (info.get("entries") or []) if e]
+            if not entries:
+                raise ValueError("找不到符合的影片")
+            info = entries[0]
+
+        if info.get("is_live"):
+            raise ValueError("不支援播放進行中的直播")
+
+        requested = info.get("requested_downloads") or []
+        if requested and requested[0].get("filepath"):
+            filepath = Path(requested[0]["filepath"])
+        else:
+            filepath = Path(ydl.prepare_filename(info))
+
+    if not filepath.exists():
+        raise ValueError("音訊下載失敗，找不到暫存檔案")
 
     return {
-        "url": info["url"],
-        "title": info.get("title", "未知曲目"),
-        "headers": info.get("http_headers") or {},
-        "webpage_url": info.get("webpage_url") or query,
+        "filepath": filepath,
+        "title": info.get("title") or "未知曲目",
+        "webpage_url": info.get("webpage_url") or target_url,
     }
 
 
-def build_ffmpeg_source(url: str, headers: dict[str, str]) -> discord.FFmpegPCMAudio:
-    """建立 FFmpeg 音源，必要時附上 yt-dlp 提供的 HTTP headers"""
-    before_options = FFMPEG_OPTIONS["before_options"]
-    if headers:
-        header_lines = "".join(f"{key}: {value}\r\n" for key, value in headers.items())
-        before_options += " -headers " + shlex.quote(header_lines)
-    return discord.FFmpegPCMAudio(
-        url,
-        before_options=before_options,
-        options=FFMPEG_OPTIONS["options"],
-    )
+def _cleanup_stale_temp_files() -> None:
+    """啟動時清掉上次異常中斷可能殘留的暫存音訊檔"""
+    if not TEMP_DIR.exists():
+        return
+    for item in TEMP_DIR.iterdir():
+        if item.is_file():
+            try:
+                item.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 class Music(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        _cleanup_stale_temp_files()
         # 每個伺服器各自的播放清單（Python list，索引就是 0, 1, 2, ...）
         self.queues: dict[int, list[dict[str, str]]] = {}
         # 每個伺服器目前正在播放的歌曲
@@ -150,26 +314,30 @@ class Music(commands.Cog):
         display_link: str,
         token: int,
     ) -> None:
-        source = build_ffmpeg_source(audio["url"], audio["headers"])
-        self.current[guild.id] = {
-            "title": audio["title"],
-            "link": display_link,
-            "webpage_url": audio["webpage_url"],
-        }
+        source = TempFileAudio(audio["filepath"], options=FFMPEG_OPTIONS["options"])
+        try:
+            self.current[guild.id] = {
+                "title": audio["title"],
+                "link": display_link,
+                "webpage_url": audio["webpage_url"],
+            }
 
-        if vc.is_playing() or vc.is_paused():
-            vc.stop()
+            if vc.is_playing() or vc.is_paused():
+                vc.stop()
 
-        loop = asyncio.get_running_loop()
+            loop = asyncio.get_running_loop()
 
-        def after_playback(error: Exception | None):
-            if error is not None:
-                logger.error("Music playback failed: %s", error)
-            loop.call_soon_threadsafe(
-                lambda: asyncio.create_task(self._on_track_end(guild, token, error))
-            )
+            def after_playback(error: Exception | None):
+                if error is not None:
+                    logger.error("Music playback failed: %s", error)
+                loop.call_soon_threadsafe(
+                    lambda: asyncio.create_task(self._on_track_end(guild, token, error))
+                )
 
-        vc.play(source, after=after_playback)
+            vc.play(source, after=after_playback)
+        except Exception:
+            source.cleanup()
+            raise
 
     async def _on_track_end(
         self, guild: discord.Guild, expected_token: int, error: Exception | None
@@ -191,7 +359,7 @@ class Music(commands.Cog):
             track = queue.pop(0)
             new_token = self._bump_token(guild.id)
             try:
-                audio = await asyncio.to_thread(get_audio, track["webpage_url"])
+                audio = await asyncio.to_thread(download_audio, track["webpage_url"])
             except Exception as e:
                 await self._send_notice(guild.id, f"播放失敗（{track['title']}）：{e}")
                 if self._play_tokens.get(guild.id) != new_token:
@@ -199,10 +367,12 @@ class Music(commands.Cog):
                 continue
 
             if self._play_tokens.get(guild.id) != new_token:
+                await asyncio.to_thread(_safe_unlink, audio["filepath"])
                 return
 
             vc = guild.voice_client
             if vc is None or not vc.is_connected():
+                await asyncio.to_thread(_safe_unlink, audio["filepath"])
                 return
 
             self._start_audio(guild, vc, audio, track["link"], new_token)
@@ -299,31 +469,37 @@ class Music(commands.Cog):
             self.text_channels[guild.id] = interaction.channel
             track = queue.pop(0)
             token = self._bump_token(guild.id)
+            audio = None
 
             try:
                 vc = guild.voice_client
                 if vc is None:
                     vc = await target_channel.connect()
 
-                audio = await asyncio.to_thread(get_audio, track["webpage_url"])
+                audio = await asyncio.to_thread(download_audio, track["webpage_url"])
                 if self._play_tokens.get(guild.id) != token:
+                    await asyncio.to_thread(_safe_unlink, audio["filepath"])
                     await interaction.followup.send("播放已取消")
                     return
 
                 vc = guild.voice_client
                 if vc is None or not vc.is_connected():
+                    await asyncio.to_thread(_safe_unlink, audio["filepath"])
                     await interaction.followup.send("Bot 已離開語音頻道")
                     return
 
                 self._start_audio(guild, vc, audio, track["link"], token)
+                audio = None  # 已交由 TempFileAudio 接管刪除
                 await interaction.followup.send(
-                    f"正在播放：{audio['title']}\n連結：{track['link']}"
+                    f"正在播放：{self.current[guild.id]['title']}\n連結：{track['link']}"
                 )
             except Exception as e:
+                if audio is not None:
+                    await asyncio.to_thread(_safe_unlink, audio["filepath"])
                 await interaction.followup.send(f"播放失敗：{e}")
             return
 
-        # 情況 2：有填 link → 直接播放該首
+        # 情況 2：有填 link → 直接下載並播放該首
         target_channel, err = self._resolve_voice_target(interaction)
         if err:
             await interaction.response.send_message(err, ephemeral=True)
@@ -331,23 +507,30 @@ class Music(commands.Cog):
 
         await interaction.response.defer()
         self.text_channels[guild.id] = interaction.channel
+        audio = None
 
         try:
             vc = guild.voice_client
             if vc is None:
                 vc = await target_channel.connect()
 
-            audio = await asyncio.to_thread(get_audio, link)
+            audio = await asyncio.to_thread(download_audio, link)
 
             vc = guild.voice_client
             if vc is None or not vc.is_connected():
+                await asyncio.to_thread(_safe_unlink, audio["filepath"])
                 await interaction.followup.send("Bot 已離開語音頻道")
                 return
 
             token = self._bump_token(guild.id)
             self._start_audio(guild, vc, audio, link, token)
-            await interaction.followup.send(f"正在播放：{audio['title']}\n連結：{link}")
+            audio = None  # 已交由 TempFileAudio 接管刪除
+            await interaction.followup.send(
+                f"正在播放：{self.current[guild.id]['title']}\n連結：{link}"
+            )
         except Exception as e:
+            if audio is not None:
+                await asyncio.to_thread(_safe_unlink, audio["filepath"])
             await interaction.followup.send(f"播放失敗：{e}")
 
     @app_commands.command(name="pause", description="暫停播放音樂")
@@ -390,27 +573,33 @@ class Music(commands.Cog):
         self.text_channels[guild.id] = interaction.channel
         track = queue.pop(0)
         token = self._bump_token(guild.id)
+        audio = None
 
         try:
             vc = guild.voice_client
             if vc is None:
                 vc = await target_channel.connect()
 
-            audio = await asyncio.to_thread(get_audio, track["webpage_url"])
+            audio = await asyncio.to_thread(download_audio, track["webpage_url"])
             if self._play_tokens.get(guild.id) != token:
+                await asyncio.to_thread(_safe_unlink, audio["filepath"])
                 await interaction.followup.send("播放已取消")
                 return
 
             vc = guild.voice_client
             if vc is None or not vc.is_connected():
+                await asyncio.to_thread(_safe_unlink, audio["filepath"])
                 await interaction.followup.send("Bot 已離開語音頻道")
                 return
 
             self._start_audio(guild, vc, audio, track["link"], token)
+            audio = None  # 已交由 TempFileAudio 接管刪除
             await interaction.followup.send(
-                f"正在播放下一首：{audio['title']}\n連結：{track['link']}"
+                f"正在播放下一首：{self.current[guild.id]['title']}\n連結：{track['link']}"
             )
         except Exception as e:
+            if audio is not None:
+                await asyncio.to_thread(_safe_unlink, audio["filepath"])
             await interaction.followup.send(f"播放失敗：{e}")
 
     @app_commands.command(name="add", description="加入音樂到播放清單中")
@@ -420,18 +609,18 @@ class Music(commands.Cog):
         await interaction.response.defer()
 
         try:
-            audio = await asyncio.to_thread(get_audio, link)
+            track = await asyncio.to_thread(resolve_track, link)
             queue = self.get_queue(interaction.guild.id)
             queue.append(
                 {
-                    "title": audio["title"],
+                    "title": track["title"],
                     "link": link,
-                    "webpage_url": audio["webpage_url"],
+                    "webpage_url": track["webpage_url"],
                 }
             )
             index = len(queue) - 1
             await interaction.followup.send(
-                f"已加入播放清單（編號 `{index}`）：{audio['title']}\n連結：{link}"
+                f"已加入播放清單（編號 `{index}`）：{track['title']}\n連結：{link}"
             )
         except Exception as e:
             await interaction.followup.send(f"加入失敗：{e}")
