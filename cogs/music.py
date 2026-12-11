@@ -9,7 +9,6 @@ from discord.ext import commands
 
 logger = logging.getLogger(__name__)
 
-# yt-dlp 設定：只抓音訊，並使用電腦上的 Node.js 解析 YouTube
 YDL_OPTIONS = {
     "format": "bestaudio/best",
     "noplaylist": True,
@@ -17,7 +16,6 @@ YDL_OPTIONS = {
     "js_runtimes": {"node": {}},
 }
 
-# FFmpeg 設定：斷線自動重連，只要聲音不要畫面
 FFMPEG_OPTIONS = {
     "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
     "options": "-vn",
@@ -123,7 +121,30 @@ class Music(commands.Cog):
         else:
             await interaction.response.send_message("我不在語音頻道裡")
 
+    @app_commands.command(name="join", description="讓Bot加入指定的語音頻道")
+    @app_commands.guild_only()
+    @app_commands.rename(channel="語音房")
+    @app_commands.describe(channel="選擇要加入的語音頻道")
+    async def join(self, interaction: discord.Interaction, channel: discord.VoiceChannel):
+        await interaction.response.defer()
 
-# main.py 執行 load_extension("cogs.music") 時會呼叫這個函式
+        try:
+            vc = interaction.guild.voice_client
+            if vc and vc.channel == channel:
+                await interaction.followup.send(f"我已經在{channel.mention}了")
+                return
+
+            if vc is None:
+                await channel.connect()
+            else:
+                await vc.move_to(channel)
+
+            await interaction.followup.send(f"已加入 {channel.mention}")
+        except Exception as e:
+            # 例如 Bot 沒有該頻道的「連接」權限
+            await interaction.followup.send(f"加入失敗：{e}")
+
+
+# main.py執行 load_extension("cogs.music") 時會呼叫這個函式
 async def setup(bot):
     await bot.add_cog(Music(bot))
