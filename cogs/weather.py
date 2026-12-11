@@ -74,12 +74,14 @@ class Weather(commands.Cog):
             # 1. 地名 → 經緯度（限定國家）
             async with session.get(
                 "https://geocoding-api.open-meteo.com/v1/search",
+              
                 params={
                     "name": name,
                     "count": 1,
                     "language": "zh",
                     "countryCode": code,
                 },
+
             ) as response:
                 response.raise_for_status()
                 geo = await response.json()
