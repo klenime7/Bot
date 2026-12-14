@@ -22,6 +22,7 @@ class Bot(commands.Bot):
         await self.load_extension("cogs.wordfilter")
         await self.load_extension("cogs.weather")
         await self.load_extension("cogs.music")
+        await self.load_extension("cogs.daily_remind")
         synced = await self.tree.sync()
         print(f"已同步 {len(synced)} 個斜線指令")
 
