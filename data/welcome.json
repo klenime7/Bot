@@ -1,0 +1,10 @@
+{
+  "1556124555167273080": {
+    "leave": {
+      "enabled": false,
+      "channel_id": null,
+      "message": "{user} 離開了 {server}，目前剩下 {count} 位成員。",
+      "image_url": null
+    }
+  }
+}
