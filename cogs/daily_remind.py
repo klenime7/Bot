@@ -1,6 +1,8 @@
 """個人待辦清單與自訂時間提醒。"""
 
+import asyncio
 import json
+from calendar import monthrange
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -32,6 +34,420 @@ def parse_clock(value: str) -> datetime:
     raise ValueError("clock 格式不正確")
 
 
+class ReminderFieldSelect(discord.ui.Select):
+    def __init__(
+        self,
+        form: "ReminderCreationView",
+        field: str,
+        label: str,
+        options: list[discord.SelectOption],
+        row: int,
+    ):
+        self.form = form
+        self.field = field
+        super().__init__(
+            placeholder=label,
+            options=options,
+            min_values=1,
+            max_values=1,
+            row=row,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.form.update_field(interaction, self.field, self.values[0])
+
+
+class ReminderActionButton(discord.ui.Button):
+    def __init__(
+        self,
+        form: "ReminderCreationView",
+        label: str,
+        action: str,
+        row: int,
+        style: discord.ButtonStyle = discord.ButtonStyle.secondary,
+        disabled: bool = False,
+    ):
+        self.form = form
+        self.action = action
+        super().__init__(label=label, style=style, row=row, disabled=disabled)
+
+    async def callback(self, interaction: discord.Interaction):
+        await self.form.handle_action(interaction, self.action)
+
+
+class ReminderTitleModal(discord.ui.Modal, title="新增提醒"):
+    thing = discord.ui.TextInput(
+        label="提醒事項",
+        placeholder="輸入要提醒自己的事項",
+        max_length=100,
+    )
+
+    def __init__(self, cog: "DailyRemind", user_id: int):
+        super().__init__()
+        self.cog = cog
+        self.user_id = user_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "❌ 這不是你的提醒設定視窗。", ephemeral=True
+            )
+            return
+
+        thing = str(self.thing).strip()
+        if not thing:
+            await interaction.response.send_message(
+                "❌ 提醒事項不能只有空白。", ephemeral=True
+            )
+            return
+
+        view = ReminderCreationView(self.cog, self.user_id, thing)
+        now = datetime.now(TAIPEI)
+        view.normalize_selection(now)
+        view.rebuild_components(now)
+        await interaction.response.send_message(
+            embed=view.make_embed(now), view=view, ephemeral=True
+        )
+        view.start_refresh(interaction)
+
+
+class ReminderCreationView(discord.ui.View):
+    def __init__(self, cog: "DailyRemind", user_id: int, thing: str):
+        super().__init__(timeout=15 * 60)
+        self.cog = cog
+        self.user_id = user_id
+        self.thing = thing
+        self.stage = "date"
+        self.year = 0
+        self.month = 1
+        self.day = 1
+        self.hour = 0
+        self.minute = 0
+        self.minute_page = -1
+        self.refresh_interaction: discord.Interaction | None = None
+        self.refresh_task: asyncio.Task | None = None
+
+    def selected_time(self) -> datetime:
+        return datetime(
+            self.year,
+            self.month,
+            self.day,
+            self.hour,
+            self.minute,
+            tzinfo=TAIPEI,
+        )
+
+    def normalize_selection(self, now: datetime):
+        reset_time = False
+        if self.year == 0:
+            next_minute = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+            self.year = next_minute.year
+            self.month = next_minute.month
+            self.day = next_minute.day
+            self.hour = next_minute.hour
+            self.minute = next_minute.minute
+            reset_time = True
+
+        self.year = min(max(self.year, now.year), now.year + 24)
+        min_month = now.month if self.year == now.year else 1
+        self.month = min(max(self.month, min_month), 12)
+
+        min_day = (
+            now.day
+            if self.year == now.year and self.month == now.month
+            else 1
+        )
+        max_day = monthrange(self.year, self.month)[1]
+        self.day = min(max(self.day, min_day), max_day)
+
+        min_hour = (
+            now.hour
+            if self.year == now.year
+            and self.month == now.month
+            and self.day == now.day
+            else 0
+        )
+        self.hour = min(max(self.hour, min_hour), 23)
+
+        if self.selected_time() <= now:
+            next_minute = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+            self.year = next_minute.year
+            self.month = next_minute.month
+            self.day = next_minute.day
+            self.hour = next_minute.hour
+            self.minute = next_minute.minute
+            reset_time = True
+
+        available_pages = self.available_minute_pages(now)
+        selected_page = self.minute // 25
+        if reset_time or self.minute_page not in available_pages:
+            self.minute_page = (
+                selected_page
+                if selected_page in available_pages
+                else available_pages[0]
+            )
+
+    def available_minute_pages(self, now: datetime) -> list[int]:
+        return [
+            page
+            for page in range(3)
+            if self.minute_options(now, page)
+        ]
+
+    def is_current_hour(self, now: datetime) -> bool:
+        return (
+            self.year == now.year
+            and self.month == now.month
+            and self.day == now.day
+            and self.hour == now.hour
+        )
+
+    def minute_options(self, now: datetime, page: int) -> list[int]:
+        start = page * 25
+        end = min(start + 25, 60)
+        values = list(range(start, end))
+        if self.is_current_hour(now):
+            values = [value for value in values if value > now.minute]
+        return values
+
+    def options(
+        self, values: range | list[int], selected: int
+    ) -> list[discord.SelectOption]:
+        return [
+            discord.SelectOption(
+                label=f"{value:02d}",
+                value=str(value),
+                default=value == selected,
+            )
+            for value in values
+        ]
+
+    def rebuild_components(self, now: datetime):
+        self.clear_items()
+        if self.stage == "date":
+            min_month = now.month if self.year == now.year else 1
+            self.add_item(
+                ReminderFieldSelect(
+                    self,
+                    "year",
+                    "年",
+                    self.options(range(now.year, now.year + 25), self.year),
+                    row=0,
+                )
+            )
+            self.add_item(
+                ReminderFieldSelect(
+                    self,
+                    "month",
+                    "月",
+                    self.options(range(min_month, 13), self.month),
+                    row=1,
+                )
+            )
+            min_day = (
+                now.day
+                if self.year == now.year and self.month == now.month
+                else 1
+            )
+            days = range(min_day, monthrange(self.year, self.month)[1] + 1)
+            self.add_item(
+                ReminderFieldSelect(
+                    self, "day", "日", self.options(days, self.day), row=2
+                )
+            )
+            self.add_item(
+                ReminderActionButton(
+                    self, "選擇時、分", "time", row=3, style=discord.ButtonStyle.primary
+                )
+            )
+            return
+
+        min_hour = (
+            now.hour
+            if self.year == now.year
+            and self.month == now.month
+            and self.day == now.day
+            else 0
+        )
+        self.add_item(
+            ReminderFieldSelect(
+                self, "hour", "時", self.options(range(min_hour, 24), self.hour), row=0
+            )
+        )
+        self.add_item(
+            ReminderFieldSelect(
+                self,
+                "minute",
+                "分",
+                self.options(self.minute_options(now, self.minute_page), self.minute),
+                row=1,
+            )
+        )
+        pages = self.available_minute_pages(now)
+        page_index = pages.index(self.minute_page)
+        self.add_item(
+            ReminderActionButton(
+                self,
+                "返回日期",
+                "date",
+                row=2,
+            )
+        )
+        self.add_item(
+            ReminderActionButton(
+                self,
+                "上一頁分鐘",
+                "minute_prev",
+                row=2,
+                disabled=page_index == 0,
+            )
+        )
+        self.add_item(
+            ReminderActionButton(
+                self,
+                "下一頁分鐘",
+                "minute_next",
+                row=2,
+                disabled=page_index == len(pages) - 1,
+            )
+        )
+        self.add_item(
+            ReminderActionButton(
+                self,
+                "建立提醒",
+                "create",
+                row=2,
+                style=discord.ButtonStyle.success,
+            )
+        )
+
+    def make_embed(self, now: datetime) -> discord.Embed:
+        due_at = self.selected_time()
+        embed = discord.Embed(
+            title="新增個人提醒",
+            description=(
+                f"提醒事項：{self.thing}\n"
+                f"提醒時間：\n"
+                f"年：{due_at.year}　月：{due_at.month:02d}　"
+                f"日：{due_at.day:02d}\n"
+                f"時：{due_at.hour:02d}　分：{due_at.minute:02d}"
+            ),
+            color=discord.Color.blurple(),
+        )
+        embed.set_footer(
+            text=f"台灣時間 · 選單每分鐘更新一次 · 更新時間 {now:%H:%M}"
+        )
+        return embed
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "❌ 這不是你的提醒設定視窗。", ephemeral=True
+            )
+            return False
+        return True
+
+    async def update_field(
+        self, interaction: discord.Interaction, field: str, value: str
+    ):
+        setattr(self, field, int(value))
+        if field == "hour":
+            self.minute_page = self.minute // 25
+        now = datetime.now(TAIPEI)
+        self.normalize_selection(now)
+        self.rebuild_components(now)
+        await interaction.response.edit_message(
+            embed=self.make_embed(now), view=self
+        )
+
+    async def handle_action(self, interaction: discord.Interaction, action: str):
+        now = datetime.now(TAIPEI)
+        self.normalize_selection(now)
+        if action == "time":
+            self.stage = "time"
+        elif action == "date":
+            self.stage = "date"
+        elif action == "minute_prev":
+            pages = self.available_minute_pages(now)
+            self.minute_page = pages[max(0, pages.index(self.minute_page) - 1)]
+        elif action == "minute_next":
+            pages = self.available_minute_pages(now)
+            self.minute_page = pages[
+                min(len(pages) - 1, pages.index(self.minute_page) + 1)
+            ]
+        elif action == "create":
+            due_at = self.selected_time()
+            if due_at <= now:
+                self.rebuild_components(now)
+                await interaction.response.edit_message(
+                    embed=self.make_embed(now), view=self
+                )
+                return
+
+            todos = self.cog.user_todos(self.user_id)
+            todo_id = uuid4().hex[:8]
+            while any(todo["id"] == todo_id for todo in todos):
+                todo_id = uuid4().hex[:8]
+
+            todos.append(
+                {
+                    "id": todo_id,
+                    "title": self.thing,
+                    "due_at": due_at.isoformat(),
+                    "completed": False,
+                    "notified": False,
+                }
+            )
+            self.cog.save_data()
+            self.stop()
+            if self.refresh_task is not None:
+                self.refresh_task.cancel()
+            await interaction.response.edit_message(
+                content=(
+                    f"✅ 已新增待辦 **{self.thing}**\n"
+                    f"提醒時間：{due_at:%Y-%m-%d %H:%M}（台灣時間）\n"
+                    f"編號：`{todo_id}`"
+                ),
+                embed=None,
+                view=None,
+            )
+            return
+
+        self.rebuild_components(now)
+        await interaction.response.edit_message(
+            embed=self.make_embed(now), view=self
+        )
+
+    def start_refresh(self, interaction: discord.Interaction):
+        self.refresh_interaction = interaction
+        self.refresh_task = asyncio.create_task(self.refresh_loop())
+
+    async def refresh_loop(self):
+        interaction = self.refresh_interaction
+        if interaction is None:
+            return
+        while not self.is_finished():
+            now = datetime.now(TAIPEI)
+            await asyncio.sleep(60 - now.second)
+            if self.is_finished():
+                return
+            now = datetime.now(TAIPEI)
+            self.normalize_selection(now)
+            self.rebuild_components(now)
+            try:
+                await interaction.edit_original_response(
+                    embed=self.make_embed(now), view=self
+                )
+            except discord.HTTPException as error:
+                print(f"[Todo] 無法更新提醒選單：{error}")
+                self.stop()
+                return
+
+    async def on_timeout(self):
+        if self.refresh_task is not None:
+            self.refresh_task.cancel()
+
+
 class DailyRemind(commands.Cog):
     daily = app_commands.Group(name="daily", description="管理待辦事項與提醒")
 
@@ -60,62 +476,9 @@ class DailyRemind(commands.Cog):
         return self.data.setdefault(str(user_id), [])
 
     @daily.command(name="remind", description="新增待辦事項與提醒時間")
-    @app_commands.describe(
-        thing="待辦事項（最多 100 字）",
-        clock=(
-            "台灣時間：YYYY、YYYY-MM、YYYY-MM-DD 或加上 HH[:MM[:SS]]；"
-            "缺少日期補 01，時間補 00"
-        ),
-    )
-    async def todo_add(
-        self,
-        interaction: discord.Interaction,
-        thing: app_commands.Range[str, 1, 100],
-        clock: str,
-    ):
-        thing = thing.strip()
-        if not thing:
-            await interaction.response.send_message(
-                "❌ 待辦事項不能只有空白。", ephemeral=True
-            )
-            return
-
-        try:
-            due_at = parse_clock(clock)
-        except ValueError:
-            await interaction.response.send_message(
-                "❌ 時間格式不正確。可使用 `YYYY`、`YYYY-MM`、`YYYY-MM-DD`，"
-                "或加上小時、分鐘、秒（台灣時間）。",
-                ephemeral=True,
-            )
-            return
-
-        if due_at <= datetime.now(TAIPEI):
-            await interaction.response.send_message(
-                "❌ 提醒時間必須是未來時間。", ephemeral=True
-            )
-            return
-
-        todos = self.user_todos(interaction.user.id)
-        todo_id = uuid4().hex[:8]
-        while any(todo["id"] == todo_id for todo in todos):
-            todo_id = uuid4().hex[:8]
-
-        todos.append(
-            {
-                "id": todo_id,
-                "title": thing,
-                "due_at": due_at.isoformat(),
-                "completed": False,
-                "notified": False,
-            }
-        )
-        self.save_data()
-        await interaction.response.send_message(
-            f"✅ 已新增待辦 **{thing}**\n"
-            f"提醒時間：{due_at:%Y-%m-%d %H:%M:%S}（台灣時間）\n"
-            f"編號：`{todo_id}`",
-            ephemeral=True,
+    async def todo_add(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(
+            ReminderTitleModal(self, interaction.user.id)
         )
 
     @daily.command(name="list", description="查看自己的待辦事項")
