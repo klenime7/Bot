@@ -12,3 +12,5 @@
 `clock` 可輸入 `YYYY`、`YYYY-MM`、`YYYY-MM-DD`，或再加上小時、分鐘、秒，例如 `2026-12-08 18:30`。缺少的日期部分補為 1，時間部分補為 00。
 
 提醒會以私訊傳送；請允許 bot 傳送私人訊息。待辦資料保存在 `data/todos.json`。
+
+邀請連結:https://discord.com/oauth2/authorize?client_id=1574677703762649098
