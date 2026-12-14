@@ -40,6 +40,49 @@
 uv sync
 ```
 
+### 依賴套件樹
+
+以下為 `uv tree` 的輸出：
+
+```text
+Resolved 29 packages in 1ms
+au-code v0.1.0
+├── davey v0.1.7
+├── discord-py[voice] v2.7.1
+│   ├── aiohttp v3.14.5
+│   │   ├── aiohappyeyeballs v2.7.1
+│   │   ├── aiosignal v1.4.0
+│   │   │   ├── frozenlist v1.8.0
+│   │   │   └── typing-extensions v4.16.0
+│   │   ├── attrs v26.1.0
+│   │   ├── frozenlist v1.8.0
+│   │   ├── multidict v7.2.1
+│   │   ├── propcache v0.5.4
+│   │   ├── typing-extensions v4.16.0
+│   │   └── yarl v1.25.1
+│   │       ├── idna v3.20
+│   │       ├── multidict v7.2.1
+│   │       └── propcache v0.5.4
+│   ├── davey v0.1.7 (extra: voice)
+│   └── pynacl v1.5.0 (extra: voice)
+│       └── cffi v2.1.1
+│           └── pycparser v3.12
+├── python-dotenv v1.2.4
+└── yt-dlp[default] v2026.12.6
+    ├── brotli v1.2.1 (extra: default)
+    ├── certifi v2026.11.20 (extra: default)
+    ├── mutagen v1.48.1 (extra: default)
+    ├── pycryptodomex v3.24.2 (extra: default)
+    ├── requests v2.34.2 (extra: default)
+    │   ├── certifi v2026.11.20
+    │   ├── charset-normalizer v3.5.3
+    │   ├── idna v3.20
+    │   └── urllib3 v2.8.0
+    ├── urllib3 v2.8.0 (extra: default)
+    ├── websockets v17.4 (extra: default)
+    └── yt-dlp-ejs v0.9.0 (extra: default)
+```
+
 ### 設定環境變數
 
 在專案根目錄建立 `.env`：
