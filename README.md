@@ -109,7 +109,3 @@ AU-Code/
 ├── pyproject.toml
 └── README.md
 ```
-
-## 邀請機器人
-
-https://discord.com/oauth2/authorize?client_id=1574677703762649098
