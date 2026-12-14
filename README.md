@@ -32,7 +32,7 @@
 - Python 3.12（專案設定為 3.12）
 - Discord 應用程式與機器人 Token
 - 網路連線
-- 音樂播放環境需支援 ffmpeg 與 Opus
+- 音樂播放環境需支援 ffmpeg 與 Node.js
 
 ### 安裝依賴
 
